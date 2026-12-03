@@ -119,6 +119,20 @@ fn client_rate_hz(applied_hz: f64) -> f64 {
     }
 }
 
+/// Removes `clock_offset` from a clock lead and its rate, because that share of the
+/// lead does not move the carrier.
+fn oscillator_lead(
+    ahead_ticks: f64,
+    rate_error: f64,
+    device_ticks: f64,
+    clock_offset: f64,
+) -> (f64, f64) {
+    (
+        ahead_ticks - device_ticks * clock_offset / (1.0 + clock_offset),
+        (rate_error - clock_offset) / (1.0 + clock_offset),
+    )
+}
+
 fn rotate(
     samples: &mut [Complex32],
     carrier_hz: f64,
@@ -211,7 +225,15 @@ pub fn discipline(
     let map = SharedMap::new();
     let status = SharedStatus::new();
     let correct = gps == crate::Gps::Pps;
-    let servo = Servo::new(tick_rate, Arc::clone(&map), Arc::clone(&status), correct);
+    let clock_offset = tx.clock_rate_offset();
+    let held_rate = (!correct && clock_offset != 0.0).then_some(clock_offset);
+    let servo = Servo::new(
+        tick_rate,
+        Arc::clone(&map),
+        Arc::clone(&status),
+        correct,
+        held_rate,
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let runner = std::thread::Builder::new()
         .name("clock-discipline".to_string())
@@ -226,7 +248,7 @@ pub fn discipline(
         stop,
         runner: std::sync::Mutex::new(Some(runner)),
     });
-    if !correct {
+    if !correct && held_rate.is_none() {
         let rx = rx.map(|inner| -> Box<dyn RadioRx> {
             Box::new(timestamps::TimestampedRx {
                 inner,
@@ -239,20 +261,56 @@ pub fn discipline(
         ));
     }
     let kernel = Arc::new(interp::Kernel::new());
-    let tx: Box<dyn RadioTx> = Box::new(tx::DisciplinedTx::new(
-        tx,
-        Arc::clone(&shared),
-        Arc::clone(&kernel),
-        tx_carrier_hz,
-    ));
+    let tx: Box<dyn RadioTx> = Box::new(
+        tx::DisciplinedTx::new(tx, Arc::clone(&shared), Arc::clone(&kernel), tx_carrier_hz)
+            .with_clock_offset(clock_offset),
+    );
     let rx = rx.map(|rx| -> Box<dyn RadioRx> {
-        Box::new(rx::DisciplinedRx::new(rx, shared, kernel, rx_carrier_hz))
+        Box::new(
+            rx::DisciplinedRx::new(rx, shared, kernel, rx_carrier_hz)
+                .with_clock_offset(clock_offset),
+        )
     });
     Ok((tx, rx))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod oscillator_lead_tests {
+    use super::oscillator_lead;
+
+    const CLOCK_OFFSET: f64 = 5.65e-9;
+    const TICKS: f64 = 39_321_600.0 * 600.0;
+
+    #[test]
+    fn a_lead_the_device_makes_from_an_exact_oscillator_leaves_the_carrier_alone() {
+        let ahead = TICKS * CLOCK_OFFSET / (1.0 + CLOCK_OFFSET);
+        let (lead, rate) = oscillator_lead(ahead, CLOCK_OFFSET, TICKS, CLOCK_OFFSET);
+        assert!(lead.abs() < 1e-6, "lead={lead}");
+        assert_eq!(rate, 0.0);
+    }
+
+    #[test]
+    fn an_oscillator_error_on_top_of_the_clock_offset_is_kept() {
+        const OSCILLATOR_ERROR: f64 = 220e-9;
+        let total = (1.0 + OSCILLATOR_ERROR) * (1.0 + CLOCK_OFFSET) - 1.0;
+        let ahead = TICKS * total / (1.0 + total);
+        let (lead, rate) = oscillator_lead(ahead, total, TICKS, CLOCK_OFFSET);
+        assert!((rate - OSCILLATOR_ERROR).abs() < 1e-15, "rate={rate}");
+        let expected = TICKS * OSCILLATOR_ERROR / (1.0 + total);
+        assert!(
+            (lead - expected).abs() < 1e-3,
+            "lead={lead} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn a_device_with_no_clock_offset_is_unchanged() {
+        assert_eq!(oscillator_lead(12.5, 3e-7, 1e9, 0.0), (12.5, 3e-7));
+    }
+}
 
 #[cfg(test)]
 mod pulse_second_tests {

@@ -25,7 +25,7 @@ const SATELLITE_READ_EVERY: u32 = 10;
 /// The GPS receiver of a USRP and the pulse it latches device time on.
 struct UhdGpsPulse {
     usrp: Arc<SharedUsrp>,
-    tick_rate: u64,
+    clock_hz: f64,
     reports: u32,
     fix_data: nmea::FixData,
 }
@@ -44,7 +44,7 @@ impl UhdGpsPulse {
 
 impl crate::discipline::PulseSource for UhdGpsPulse {
     fn device_ticks(&mut self) -> Result<u64, Error> {
-        self.usrp.current_ticks(self.tick_rate)
+        self.usrp.current_ticks(self.clock_hz)
     }
 
     fn last_pulse_ticks(&mut self) -> Result<u64, Error> {
@@ -52,7 +52,7 @@ impl crate::discipline::PulseSource for UhdGpsPulse {
             let context = format!("UHD: get_time_last_pps: {e}");
             Error::from(e).context(context)
         })?;
-        Ok(timespec_to_ticks(&time, self.tick_rate))
+        Ok(timespec_to_ticks(&time, self.clock_hz))
     }
 
     fn receiver_report(&mut self) -> Result<crate::discipline::ReceiverReport, Error> {
@@ -90,12 +90,12 @@ struct SharedUsrp {
 }
 
 impl SharedUsrp {
-    fn current_ticks(&self, master_clock_rate: u64) -> Result<u64, Error> {
+    fn current_ticks(&self, clock_hz: f64) -> Result<u64, Error> {
         let ts = self.usrp.get_current_time(0).map_err(|e| {
             let context = format!("UHD: get_current_time: {}", e);
             Error::from(e).context(context)
         })?;
-        Ok(timespec_to_ticks(&ts, master_clock_rate))
+        Ok(timespec_to_ticks(&ts, clock_hz))
     }
 
     fn configure<T>(&self, change: impl FnOnce(&Usrp) -> T) -> T {
@@ -127,27 +127,44 @@ fn record_async_tx_event(health: &mut TxRadioHealth, code: u32) {
     health.unknown_events += u64::from(code & (USER_PAYLOAD | !KNOWN) != 0);
 }
 
-fn ticks_to_timespec(ticks: u64, tick_rate: u64) -> TimeSpec {
-    let full_secs = (ticks / tick_rate) as i64;
-    let frac_ticks = ticks % tick_rate;
-    let frac_secs = frac_ticks as f64 / tick_rate as f64;
-    TimeSpec {
-        seconds: full_secs,
-        fraction: frac_secs,
+/// `clock_hz` must be the master clock rate UHD reports, not the requested one, or
+/// timestamps drift from the sample stream.
+fn ticks_to_timespec(ticks: u64, clock_hz: f64) -> TimeSpec {
+    let whole_hz = clock_hz.trunc();
+    let rate = whole_hz as u64;
+    let seconds = ticks / rate;
+    let remainder_ticks = (ticks % rate) as f64 - seconds as f64 * (clock_hz - whole_hz);
+    let mut seconds = seconds as i64;
+    let mut fraction = remainder_ticks / clock_hz;
+    if fraction < 0.0 {
+        seconds -= 1;
+        fraction += 1.0;
     }
+    TimeSpec { seconds, fraction }
 }
 
-fn timespec_to_ticks(ts: &TimeSpec, tick_rate: u64) -> u64 {
-    let rate_i = tick_rate as i64;
-    let ticks_full = ts.seconds * rate_i;
-    let ticks_frac = (ts.fraction * tick_rate as f64).round() as i64;
-    (ticks_full + ticks_frac) as u64
+fn timespec_to_ticks(ts: &TimeSpec, clock_hz: f64) -> u64 {
+    let whole_hz = clock_hz.trunc();
+    let whole_ticks = ts.seconds * whole_hz as i64;
+    let remainder_ticks = ts.seconds as f64 * (clock_hz - whole_hz) + ts.fraction * clock_hz;
+    (whole_ticks + remainder_ticks.round() as i64) as u64
 }
 
 const NANOS_PER_SECOND: f64 = 1e9;
 
 /// Ticks per sample within this of a whole number count as aligned.
 const TICK_ALIGNMENT_TOLERANCE: f64 = 1e-6;
+
+/// The reported sample rate in samples per `tick_rate` ticks.
+fn rate_against_ticks(rate_hz: f64, clock_hz: f64, tick_rate: u64) -> f64 {
+    let ticks_per_sample = clock_hz / rate_hz;
+    let whole = ticks_per_sample.round();
+    if whole >= 1.0 && (ticks_per_sample - whole).abs() < TICK_ALIGNMENT_TOLERANCE {
+        tick_rate as f64 / whole
+    } else {
+        tick_rate as f64 / ticks_per_sample
+    }
+}
 
 fn log_tx_tick_alignment(master_clock_rate: u64, tx_sample_rate_hz: f64) {
     let ticks_per_sample = master_clock_rate as f64 / tx_sample_rate_hz;
@@ -319,6 +336,7 @@ pub struct UhdRadio {
     channel: usize,
     rx_channel: usize,
     master_clock_rate: u64,
+    clock_hz: f64,
     /// A configured clock is applied as given. Without one the backend selects a clock
     /// that divides every requested rate.
     clock_pinned: bool,
@@ -413,6 +431,7 @@ impl UhdRadio {
             channel,
             rx_channel: channel,
             master_clock_rate: actual_mcr.round() as u64,
+            clock_hz: actual_mcr,
             clock_pinned: master_clock_rate.is_some(),
             max_clock_hz: max_master_clock_rate,
             tx_rate_request_hz: None,
@@ -495,10 +514,12 @@ impl UhdRadio {
         })?;
         crate::stream::positive_hz(clock, "master clock rate")?;
         self.master_clock_rate = clock.round() as u64;
-        self.tx_rate_hz = self.usrp.get_tx_sample_rate(self.channel).map_err(|e| {
+        self.clock_hz = clock;
+        let tx_rate_hz = self.usrp.get_tx_sample_rate(self.channel).map_err(|e| {
             let context = format!("UHD: read TX rate: {e}");
             Error::from(e).context(context)
         })?;
+        self.tx_rate_hz = rate_against_ticks(tx_rate_hz, self.clock_hz, self.master_clock_rate);
         Ok(self.master_clock_rate)
     }
 
@@ -529,7 +550,14 @@ impl UhdRadio {
         };
         let clock = crate::clock::select_device_clock(&mut probe, &rates)?;
         self.master_clock_rate = clock;
-        info!("UHD: selected master_clock_rate={clock} for rates {rates:?}");
+        self.clock_hz = self.usrp.get_master_clock_rate(0).map_err(|e| {
+            let context = format!("UHD: get master clock rate: {e}");
+            Error::from(e).context(context)
+        })?;
+        info!(
+            "UHD: selected master_clock_rate={clock} actual={} for rates {rates:?}",
+            self.clock_hz
+        );
         Ok(())
     }
 
@@ -684,7 +712,7 @@ impl Radio for UhdRadio {
             let context = format!("UHD: get_current_time: {e}");
             Error::from(e).context(context)
         })?;
-        Ok(timespec_to_ticks(&ts, self.master_clock_rate))
+        Ok(timespec_to_ticks(&ts, self.clock_hz))
     }
 
     fn set_tx_gain(&mut self, gain_db: f64) -> Result<f64, Error> {
@@ -759,10 +787,11 @@ impl Radio for UhdRadio {
             "UHD: RX configured antenna={} rate={} bw={} gain={:?}",
             antenna, sample_rate_hz, bandwidth_hz, gain_db
         );
-        self.rx_rate_hz = self.usrp.get_rx_sample_rate(channel).map_err(|e| {
+        let rx_rate_hz = self.usrp.get_rx_sample_rate(channel).map_err(|e| {
             let context = format!("UHD: read RX rate: {e}");
             Error::from(e).context(context)
         })?;
+        self.rx_rate_hz = rate_against_ticks(rx_rate_hz, self.clock_hz, self.master_clock_rate);
         Ok(self.rx_rate_hz)
     }
 
@@ -808,6 +837,7 @@ impl Radio for UhdRadio {
             usrp: usrp.clone(),
             tx_streamer,
             master_clock_rate: this.master_clock_rate,
+            clock_hz: this.clock_hz,
             start_of_burst: true,
             health: TxRadioHealth::default(),
             channel: this.channel,
@@ -824,13 +854,14 @@ impl Radio for UhdRadio {
                 usrp: usrp.clone(),
                 rx_streamer: s,
                 master_clock_rate: this.master_clock_rate,
+                clock_hz: this.clock_hz,
                 channel: rx_channel,
             })
         });
         if let Some(gps) = this.gps {
             let source: Box<dyn crate::discipline::PulseSource> = Box::new(UhdGpsPulse {
                 usrp,
-                tick_rate: this.master_clock_rate,
+                clock_hz: this.clock_hz,
                 reports: 0,
                 fix_data: nmea::FixData::default(),
             });
@@ -857,6 +888,7 @@ struct UhdTxHalf {
     // Must drop after the streamer.
     usrp: Arc<SharedUsrp>,
     master_clock_rate: u64,
+    clock_hz: f64,
     start_of_burst: bool,
     health: TxRadioHealth,
     channel: usize,
@@ -867,12 +899,12 @@ struct UhdTxHalf {
 
 struct UhdClockReader {
     usrp: Arc<SharedUsrp>,
-    tick_rate: u64,
+    clock_hz: f64,
 }
 
 impl crate::RadioClock for UhdClockReader {
     fn get_hardware_time(&self) -> Result<u64, Error> {
-        self.usrp.current_ticks(self.tick_rate)
+        self.usrp.current_ticks(self.clock_hz)
     }
 }
 
@@ -880,8 +912,12 @@ impl RadioTx for UhdTxHalf {
     fn clock_reader(&self) -> Option<Box<dyn crate::RadioClock>> {
         Some(Box::new(UhdClockReader {
             usrp: Arc::clone(&self.usrp),
-            tick_rate: self.master_clock_rate,
+            clock_hz: self.clock_hz,
         }))
+    }
+
+    fn clock_rate_offset(&self) -> f64 {
+        self.clock_hz / self.master_clock_rate as f64 - 1.0
     }
 
     fn capabilities(&self) -> crate::TxCapabilities {
@@ -898,7 +934,7 @@ impl RadioTx for UhdTxHalf {
     ) -> Result<usize, Error> {
         let native = match metadata.schedule {
             crate::Schedule::At(time) => {
-                let ts = ticks_to_timespec(time.ticks(), self.master_clock_rate);
+                let ts = ticks_to_timespec(time.ticks(), self.clock_hz);
                 TransmitMetadata::with_time(
                     ts.seconds,
                     ts.fraction,
@@ -949,11 +985,11 @@ impl RadioTx for UhdTxHalf {
     }
 
     fn get_hardware_time(&self) -> Result<u64, Error> {
-        self.usrp.current_ticks(self.master_clock_rate)
+        self.usrp.current_ticks(self.clock_hz)
     }
 
     fn set_hardware_time(&self, ticks: u64) -> Result<(), Error> {
-        let ts = ticks_to_timespec(ticks, self.master_clock_rate);
+        let ts = ticks_to_timespec(ticks, self.clock_hz);
         self.usrp
             .configure(|usrp| usrp.set_time_unknown_pps(ts.seconds, ts.fraction))
             .map_err(|e| {
@@ -1069,7 +1105,7 @@ impl UhdTxHalf {
     fn send_samples(&mut self, samples: &[Complex32], tick: Option<u64>) -> Result<(), Error> {
         let metadata = match tick {
             Some(t) => {
-                let ts = ticks_to_timespec(t, self.master_clock_rate);
+                let ts = ticks_to_timespec(t, self.clock_hz);
                 TransmitMetadata::with_time(ts.seconds, ts.fraction, self.start_of_burst, false)
                     .map_err(|e| {
                         let context = format!("UHD: TX metadata: {}", e);
@@ -1111,6 +1147,7 @@ struct UhdRxHalf {
     // Must drop after the streamer.
     usrp: Arc<SharedUsrp>,
     master_clock_rate: u64,
+    clock_hz: f64,
     channel: usize,
 }
 
@@ -1123,7 +1160,7 @@ impl RadioRx for UhdRxHalf {
     }
 
     fn get_hardware_time(&self) -> Result<u64, Error> {
-        self.usrp.current_ticks(self.master_clock_rate)
+        self.usrp.current_ticks(self.clock_hz)
     }
 
     fn rx_read(&mut self, buf: &mut [Complex32], timeout_us: i64) -> Result<RxReadResult, Error> {
@@ -1146,7 +1183,7 @@ impl RadioRx for UhdRxHalf {
                 let context = format!("UHD: RX metadata: {}", e);
                 Error::from(e).context(context)
             })?
-            .map(|ts| timespec_to_ticks(&ts, self.master_clock_rate))
+            .map(|ts| timespec_to_ticks(&ts, self.clock_hz))
             .unwrap_or(0);
 
         if let Some(err) = md.last_error().map_err(|e| {
@@ -1187,7 +1224,7 @@ impl RadioRx for UhdRxHalf {
             None => StreamTime::Now,
             Some(ticks) => {
                 // `Later` names an absolute device time, not a delay.
-                let ts = ticks_to_timespec(ticks, self.master_clock_rate);
+                let ts = ticks_to_timespec(ticks, self.clock_hz);
                 let nanos = (ts.fraction * NANOS_PER_SECOND).round() as u32;
                 StreamTime::Later(std::time::Duration::new(ts.seconds as u64, nanos))
             }
@@ -1244,8 +1281,8 @@ impl RadioRx for UhdRxHalf {
 mod tests {
     use super::{
         CalibrationRxFilter, TxRadioHealth, calibration_rx_bandwidth, finish_calibration,
-        finish_tx_send, record_async_tx_event, tx_calibration_uses_rx_filter,
-        with_calibration_rx_filter,
+        finish_tx_send, rate_against_ticks, record_async_tx_event, ticks_to_timespec,
+        timespec_to_ticks, tx_calibration_uses_rx_filter, with_calibration_rx_filter,
     };
     use crate::error::{Error, ErrorKind};
     use std::cell::RefCell;
@@ -1485,5 +1522,56 @@ mod tests {
         assert_eq!(health.late_packets, 1);
         assert_eq!(health.sequence_errors, 1);
         assert_eq!(health.unknown_events, 1);
+    }
+
+    /// The rate a B210 reports for a requested 39,321,600 Hz.
+    const COERCED_CLOCK_HZ: f64 = 39_321_600.222_120_1;
+    const WRITE_TICKS: u64 = 196_608;
+
+    #[test]
+    fn a_tick_converts_to_the_time_the_device_reaches_it() {
+        for write in [0u64, 1, 899, 60_000] {
+            let ticks = write * WRITE_TICKS;
+            let time = ticks_to_timespec(ticks, COERCED_CLOCK_HZ);
+            assert!((0.0..1.0).contains(&time.fraction));
+            let seconds = time.seconds as f64 + time.fraction;
+            let device_ticks = seconds * COERCED_CLOCK_HZ;
+            assert!(
+                (device_ticks - ticks as f64).abs() < 0.01,
+                "write {write} lands {} ticks off",
+                device_ticks - ticks as f64
+            );
+        }
+    }
+
+    #[test]
+    fn tick_and_time_conversions_round_trip() {
+        const DAY_TICKS: u64 = 86_400 * 39_321_600;
+        for clock_hz in [COERCED_CLOCK_HZ, 30_720_000.0, 39_321_599.75] {
+            for ticks in [0, 1, WRITE_TICKS - 1, 39_321_600, 39_321_601, DAY_TICKS + 7] {
+                let time = ticks_to_timespec(ticks, clock_hz);
+                assert_eq!(
+                    timespec_to_ticks(&time, clock_hz),
+                    ticks,
+                    "{ticks} ticks at {clock_hz} Hz"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rate_divides_the_tick_rate_by_the_ticks_a_sample_spans() {
+        const TICK_RATE: u64 = 39_321_600;
+        let reported_hz = COERCED_CLOCK_HZ / 8.0;
+        assert_eq!(
+            rate_against_ticks(reported_hz, COERCED_CLOCK_HZ, TICK_RATE),
+            4_915_200.0
+        );
+        assert_eq!(
+            rate_against_ticks(4_915_200.0, 39_321_600.0, TICK_RATE),
+            4_915_200.0
+        );
+        let uneven = rate_against_ticks(4_000_000.0, 39_321_600.0, TICK_RATE);
+        assert!((uneven - 4_000_000.0).abs() < 1e-6);
     }
 }

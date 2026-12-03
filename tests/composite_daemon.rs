@@ -571,7 +571,9 @@ fn send_block(tx: &mut Box<dyn RadioTx>, tick: u64) {
 }
 
 #[test]
-fn a_transmitter_that_dies_does_not_leave_the_device_radiating() {
+fn a_client_that_goes_quiet_keeps_its_slice_until_its_connection_closes() {
+    const QUIET: Duration = Duration::from_millis(800);
+    const AUDIBLE: f32 = 1e-3;
     let state = Arc::new(Mutex::new(DeviceState::default()));
     let (_server, control) = start_server(state.clone());
     let (mut low, _) = open_client(control, LOW_TX_HZ, LOW_RX_HZ, false);
@@ -579,27 +581,49 @@ fn a_transmitter_that_dies_does_not_leave_the_device_radiating() {
 
     let ticks_per_client_sample = TICK_RATE / CLIENT_RATE_HZ;
     let per_block = (GRID_BLOCK / RATIO) as u64;
-    let start = low.get_hardware_time().expect("device time") + TX_LEAD_TICKS;
-    for block in 0..4u64 {
-        send_block(
-            &mut low,
-            start + block * per_block * ticks_per_client_sample,
-        );
-        std::thread::sleep(Duration::from_millis(3));
-    }
+    let send_blocks = |low: &mut Box<dyn RadioTx>| {
+        let start = low.get_hardware_time().expect("device time") + TX_LEAD_TICKS;
+        for block in 0..4u64 {
+            send_block(low, start + block * per_block * ticks_per_client_sample);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    send_blocks(&mut low);
     assert!(
         state.lock().enable_calls.contains(&true),
         "the device never started transmitting"
     );
 
-    // The client stops sending without saying so, which is what a crash looks like.
+    std::thread::sleep(QUIET);
+    assert!(
+        !state.lock().enable_calls.contains(&false),
+        "a quiet client had the device stopped: {:?}",
+        state.lock().enable_calls
+    );
+    let before = state.lock().transmits.len();
+    send_blocks(&mut low);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let heard = || {
+        state.lock().transmits[before..]
+            .iter()
+            .any(|(_, samples)| samples.iter().any(|sample| sample.norm() > AUDIBLE))
+    };
+    while Instant::now() < deadline && !heard() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        heard(),
+        "samples sent after a quiet period did not transmit"
+    );
+
+    drop(low);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !state.lock().enable_calls.contains(&false) {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
         state.lock().enable_calls.contains(&false),
-        "a dead client left the device transmitting: {:?}",
+        "a client that left kept the device transmitting: {:?}",
         state.lock().enable_calls
     );
 }
@@ -616,8 +640,7 @@ fn a_silent_client_does_not_stop_the_device_under_a_peer_still_sending() {
     let ticks_per_client_sample = TICK_RATE / CLIENT_RATE_HZ;
     let per_block = (GRID_BLOCK / RATIO) as u64;
     let start = high.get_hardware_time().expect("device time") + TX_LEAD_TICKS;
-    // The low client sends only at the start, while the high client keeps going well past the
-    // silence timeout, so the watchdog fires for one slice and not the other.
+    // The low client sends only at the start, while the high client keeps going.
     send_block(&mut low, start);
     for block in 0..90u64 {
         send_block(
@@ -632,7 +655,7 @@ fn a_silent_client_does_not_stop_the_device_under_a_peer_still_sending() {
         "a peer still sending had the device stopped under it: {:?}",
         state.lock().enable_calls
     );
-    // A slice released while a peer transmits lets a new client take that slot.
+    // A new client still gets a slice while the quiet one holds its own.
     let (mut rejoined, _) = open_client(control, LOW_TX_HZ, LOW_RX_HZ, false);
     rejoined.enable_transmit(true).expect("rejoined transmit");
     let tick = rejoined.get_hardware_time().expect("device time") + TX_LEAD_TICKS;

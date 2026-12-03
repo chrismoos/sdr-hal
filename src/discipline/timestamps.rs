@@ -34,6 +34,10 @@ impl RadioTx for TimestampedTx {
         Some(self.shared.status.status())
     }
 
+    fn clock_rate_offset(&self) -> f64 {
+        self.inner.clock_rate_offset()
+    }
+
     fn capabilities(&self) -> TxCapabilities {
         // Resetting the device clock would move every pulse the reference is anchored to.
         let inner = self.inner.capabilities();

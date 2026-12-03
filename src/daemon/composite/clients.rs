@@ -177,6 +177,23 @@ impl ClientRegistry {
         Ok(())
     }
 
+    /// Zero for a client with no TX stream configured.
+    pub(crate) fn tx_slice_delay_ns(&self, key: SocketAddr) -> i64 {
+        const NANOS_PER_SECOND: f64 = 1e9;
+        let Some(plan) = self
+            .clients
+            .get(&key)
+            .filter(|client| client.wants_tx())
+            .and_then(|client| client.tx.plan(&self.config, Direction::Tx).ok())
+        else {
+            return 0;
+        };
+        let device_rate_hz = self.config.device_rate_hz;
+        let delay_samples =
+            super::TxSlice::new(&plan, device_rate_hz, 1.0).group_delay_device_samples();
+        (delay_samples * NANOS_PER_SECOND / device_rate_hz as f64).round() as i64
+    }
+
     /// Plans both directions for a client opening its session.
     ///
     /// A client must have configured at least one direction. The error names the missing

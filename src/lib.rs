@@ -142,7 +142,9 @@ pub mod error;
 pub use calibration::{CalibratedRadio, RadioCalibration};
 #[cfg(feature = "dsp")]
 pub mod discipline;
+pub mod loop_delay;
 mod radio;
+mod shared_rx;
 mod stream;
 mod time_reference;
 pub use radio::{Radio, RadioClock, RadioRx, RadioTx, RxReadResult, TxRadioHealth};

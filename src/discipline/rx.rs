@@ -6,7 +6,7 @@ use num_complex::Complex32;
 
 use super::interp::{Kernel, TAPS, Window};
 use super::map::{MapView, Position};
-use super::{Shared, rotate};
+use super::{Shared, oscillator_lead, rotate};
 use crate::error::Error;
 use crate::{RadioRx, RxReadResult};
 
@@ -32,6 +32,7 @@ pub(crate) struct DisciplinedRx {
     kernel: Arc<Kernel>,
     window: Window,
     carrier_hz: Option<f64>,
+    clock_offset: f64,
     stream: Option<Stream>,
     raw: Vec<Complex32>,
 }
@@ -51,9 +52,15 @@ impl DisciplinedRx {
             kernel,
             window: Window::new(),
             carrier_hz,
+            clock_offset: 0.0,
             stream: None,
             raw: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_clock_offset(mut self, clock_offset: f64) -> Self {
+        self.clock_offset = clock_offset;
+        self
     }
 }
 
@@ -133,10 +140,16 @@ impl RadioRx for DisciplinedRx {
                 });
                 // The receive oscillator runs fast by the same ratio as the clock, which
                 // leaves the signal low in the baseband.
+                let (ahead, rate) = oscillator_lead(
+                    device.minus(self.view.disciplined_at(device)),
+                    rate,
+                    device.minus(Position::from_ticks(0)),
+                    self.clock_offset,
+                );
                 rotate(
                     &mut self.raw[done..done + piece],
                     carrier_hz,
-                    device.minus(self.view.disciplined_at(device)),
+                    ahead,
                     rate,
                     ticks_per_sample,
                     tick_rate,

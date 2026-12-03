@@ -198,6 +198,12 @@ pub trait RadioTx: Send {
         None
     }
 
+    /// The fraction by which the device clock exceeds [`RadioTx::tick_rate`] with an
+    /// exact oscillator. The default returns zero.
+    fn clock_rate_offset(&self) -> f64 {
+        0.0
+    }
+
     /// Reports independently supported timing and burst operations.
     fn capabilities(&self) -> crate::TxCapabilities {
         let capabilities = crate::TxCapabilities::default();
@@ -473,6 +479,10 @@ impl RadioTx for Box<dyn RadioTx> {
 
     fn clock_status(&self) -> Option<crate::ClockStatus> {
         (**self).clock_status()
+    }
+
+    fn clock_rate_offset(&self) -> f64 {
+        (**self).clock_rate_offset()
     }
 
     fn capabilities(&self) -> crate::TxCapabilities {

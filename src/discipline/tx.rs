@@ -6,7 +6,7 @@ use num_complex::Complex32;
 
 use super::interp::{AFTER, Kernel, Window};
 use super::map::{MapView, Position};
-use super::{Shared, rotate};
+use super::{Shared, oscillator_lead, rotate};
 use crate::error::Error;
 use crate::{RadioClock, RadioTx, Schedule, TxCapabilities, TxCapability, TxMetadata};
 
@@ -28,6 +28,7 @@ pub(crate) struct DisciplinedTx {
     kernel: Arc<Kernel>,
     window: Window,
     carrier_hz: Option<f64>,
+    clock_offset: f64,
     stream: Option<Stream>,
     out: Vec<Complex32>,
 }
@@ -47,9 +48,15 @@ impl DisciplinedTx {
             kernel,
             window: Window::new(),
             carrier_hz,
+            clock_offset: 0.0,
             stream: None,
             out: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_clock_offset(mut self, clock_offset: f64) -> Self {
+        self.clock_offset = clock_offset;
+        self
     }
 
     /// Ticks between two samples the client writes.
@@ -108,10 +115,16 @@ impl DisciplinedTx {
             if let Some(carrier_hz) = self.carrier_hz {
                 // The transmit oscillator runs fast by the same ratio as the clock, so
                 // the baseband moves down to keep the carrier where it was requested.
+                let (ahead, rate) = oscillator_lead(
+                    device.minus(disciplined),
+                    rate,
+                    device.minus(Position::from_ticks(0)),
+                    self.clock_offset,
+                );
                 rotate(
                     &mut self.out[start..],
                     -carrier_hz,
-                    device.minus(disciplined),
+                    ahead,
                     rate,
                     device_ticks,
                     tick_rate,

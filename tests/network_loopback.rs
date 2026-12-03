@@ -1083,7 +1083,8 @@ fn tcp_transport_carries_rx_as_well_as_tx() {
 }
 
 #[test]
-fn silent_client_has_transmit_disabled_by_server() {
+fn a_client_that_sends_nothing_keeps_transmit_enabled_until_it_leaves() {
+    const QUIET: Duration = Duration::from_millis(800);
     let state = Arc::new(Mutex::new(FakeState::default()));
     let (_server, control_addr) = start_server(state.clone());
 
@@ -1094,15 +1095,20 @@ fn silent_client_has_transmit_disabled_by_server() {
     radio
         .set_tx_sample_rate(TX_RATE_HZ as f64)
         .expect("set tx sample rate");
-    let (mut tx, _rx) = radio.split().expect("split");
+    let (mut tx, rx) = radio.split().expect("split");
     tx.enable_transmit(true).expect("enable tx");
     assert_eq!(state.lock().transmit_enabled, Some((true, None)));
 
+    std::thread::sleep(QUIET);
+    assert_eq!(state.lock().transmit_enabled, Some((true, None)));
+
+    drop(tx);
+    drop(rx);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while state.lock().transmit_enabled != Some((false, None)) {
+    while !matches!(state.lock().transmit_enabled, Some((false, _))) {
         assert!(
             Instant::now() < deadline,
-            "server never disabled TX for a silent client"
+            "server never disabled TX after the client left"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1308,7 +1314,7 @@ fn factory_preserves_server_calibration_and_applies_local_overrides() {
     let (_server, address) = start_server(state.clone());
     let config: RadioConfig = serde_json::from_value(serde_json::json!({
         "kind": "network", "addr": address.to_string(),
-        "rx_to_tx_delay_ns": LOCAL_DELAY_NS,
+        "rx_to_tx_delay_ns": LOCAL_DELAY_NS, "calibrate_loop_delay": false,
         "tx_sample_rate_hz": SAMPLE_RATE_HZ,
         "rx_sample_rate_hz": SAMPLE_RATE_HZ, "rx_bandwidth_hz": SAMPLE_RATE_HZ
     }))

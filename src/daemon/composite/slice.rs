@@ -52,36 +52,59 @@ pub(crate) struct TxSlice {
     gain: f32,
     staged: Vec<Complex32>,
     carry: Vec<Complex32>,
+    group_delay_device_samples: f64,
 }
 
 impl TxSlice {
     pub(crate) fn new(plan: &SlicePlan, device_rate_hz: u64, gain: f32) -> Self {
         let client_hz = client_rate_hz(plan, device_rate_hz);
-        Self {
-            converter: match &plan.intermediate {
-                _ if plan.denominator == 1 => TxRateConverter::Integer(
-                    PolyphaseComplexFir32::with_interpolate(&plan.taps, plan.ratio),
-                ),
-                None => TxRateConverter::Rational(RationalResampler::new(
-                    plan.ratio,
-                    plan.denominator,
-                    client_hz,
-                    plan.passband_hz,
-                )),
-                Some(stage) => {
-                    let (mid, client) = mid_client_terms(stage, plan);
-                    TxRateConverter::TwoStage {
-                        rational: RationalResampler::new(mid, client, client_hz, plan.passband_hz),
-                        integer: PolyphaseComplexFir32::with_interpolate(&stage.taps, stage.factor),
-                        mid: Vec::new(),
-                    }
+        let converter = match &plan.intermediate {
+            _ if plan.denominator == 1 => TxRateConverter::Integer(
+                PolyphaseComplexFir32::with_interpolate(&plan.taps, plan.ratio),
+            ),
+            None => TxRateConverter::Rational(RationalResampler::new(
+                plan.ratio,
+                plan.denominator,
+                client_hz,
+                plan.passband_hz,
+            )),
+            Some(stage) => {
+                let (mid, client) = mid_client_terms(stage, plan);
+                TxRateConverter::TwoStage {
+                    rational: RationalResampler::new(mid, client, client_hz, plan.passband_hz),
+                    integer: PolyphaseComplexFir32::with_interpolate(&stage.taps, stage.factor),
+                    mid: Vec::new(),
                 }
-            },
+            }
+        };
+        let device_per_client = plan.ratio as f64 / plan.denominator as f64;
+        let interpolator_delay = |taps: &[f64]| (taps.len() - 1) as f64 / 2.0;
+        let group_delay_device_samples = match (&converter, &plan.intermediate) {
+            (TxRateConverter::Integer(_), _) => interpolator_delay(&plan.taps),
+            (TxRateConverter::Rational(rational), _) => {
+                rational.group_delay_samples() as f64 * device_per_client
+            }
+            (TxRateConverter::TwoStage { rational, .. }, stage) => {
+                rational.group_delay_samples() as f64 * device_per_client
+                    + stage
+                        .as_ref()
+                        .map_or(0.0, |stage| interpolator_delay(&stage.taps))
+            }
+        };
+        Self {
+            converter,
             nco: PhasorNco::from_offset_hz(plan.offset_hz, device_rate_hz as usize),
             gain,
             staged: Vec::new(),
             carry: Vec::new(),
+            group_delay_device_samples,
         }
+    }
+
+    /// Device samples between a client sample's time and where its energy leaves
+    /// the slice. The grid does not take it off the client's timestamps.
+    pub(crate) fn group_delay_device_samples(&self) -> f64 {
+        self.group_delay_device_samples
     }
 
     /// Starts the slice at device sample `device_sample` with client sample
@@ -339,6 +362,62 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_tx_slice_reports_the_delay_it_adds_to_a_client_sample() {
+        const DEVICE_RATE: u64 = 4_915_200;
+        const DEVICE_BLOCK: usize = 9_216;
+        const BLOCKS: usize = 4;
+        const PULSE_SIGMA_SECONDS: f64 = 40e-6;
+        let config = CompositeConfig {
+            device_rate_hz: DEVICE_RATE,
+            tx_center_hz: 869_700_000,
+            rx_center_hz: 869_700_000,
+            tx_digital_backoff_db: 0.0,
+            block_duration_ms: 1.875,
+            tx_deadline_ms: 5.0,
+        };
+        for (rate, bandwidth) in [
+            (648_000u64, 200_000),
+            (388_800, 30_000),
+            (2_457_600, 1_000_000),
+            (4_915_200, 1_500_000),
+        ] {
+            let plan = config
+                .plan_slice(Direction::Tx, rate as f64, 869_700_000, Some(bandwidth))
+                .unwrap();
+            let mut slice = TxSlice::new(&plan, DEVICE_RATE, 1.0);
+            let per_block = DEVICE_BLOCK / plan.ratio * plan.denominator;
+            let center = (per_block * BLOCKS / 2) as f64;
+            let sigma = PULSE_SIGMA_SECONDS * rate as f64;
+            let mut device = Vec::new();
+            for block in 0..BLOCKS {
+                let input: Vec<Complex32> = (0..per_block)
+                    .map(|index| {
+                        let distance = ((block * per_block + index) as f64 - center) / sigma;
+                        Complex32::new((-0.5 * distance * distance).exp() as f32, 0.0)
+                    })
+                    .collect();
+                let mut output = vec![Complex32::default(); DEVICE_BLOCK];
+                slice.accumulate_into(&input, &mut output);
+                device.extend(output);
+            }
+            let energy: f64 = device.iter().map(|s| f64::from(s.norm_sqr())).sum();
+            let centroid = device
+                .iter()
+                .enumerate()
+                .map(|(index, s)| index as f64 * f64::from(s.norm_sqr()))
+                .sum::<f64>()
+                / energy;
+            let undelayed = center * plan.ratio as f64 / plan.denominator as f64;
+            let measured = centroid - undelayed;
+            assert!(
+                (measured - slice.group_delay_device_samples()).abs() < 0.6,
+                "rate={rate} measured={measured} reported={}",
+                slice.group_delay_device_samples()
+            );
         }
     }
 

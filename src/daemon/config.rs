@@ -16,6 +16,10 @@ fn default_realtime() -> bool {
     true
 }
 
+fn default_calibrate_loop_delay() -> bool {
+    true
+}
+
 fn default_listen() -> SocketAddr {
     SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -36,6 +40,7 @@ fn default_data_listen() -> SocketAddr {
 /// one exception, since its device rate is shared and cannot follow any one client.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RadiodConfig {
     /// Defaults to enabled. OS scheduling failures are logged and do not prevent startup.
     #[serde(default = "default_realtime")]
@@ -50,6 +55,10 @@ pub struct RadiodConfig {
     /// shifting or rate conversion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composite: Option<CompositeConfig>,
+    /// Composite mode only. The device transmits chirps at `composite.tx_center_hz`
+    /// when the shared stream starts.
+    #[serde(default = "default_calibrate_loop_delay")]
+    pub calibrate_loop_delay: bool,
 }
 
 impl RadiodConfig {
@@ -85,6 +94,7 @@ mod tests {
         assert_eq!(config.data_listen, default_data_listen());
         assert!(config.composite.is_none());
         assert!(config.realtime);
+        assert!(config.calibrate_loop_delay);
         let disabled: RadiodConfig = serde_json::from_str(r#"{"realtime": false}"#).unwrap();
         assert!(!disabled.realtime);
 

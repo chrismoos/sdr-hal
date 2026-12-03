@@ -53,7 +53,10 @@ pub(crate) fn open(config: &RadioConfig) -> Result<Box<dyn Radio>, Error> {
     Ok(Box::new(
         crate::CalibratedRadio::new(radio, settings.calibration)?
             .with_tx_reference_gain_db(config.device.tx_gain_db_f64())?
-            .with_rx_reference_gain_db(config.device.rx_gain_db_f64())?,
+            .with_rx_reference_gain_db(config.device.rx_gain_db_f64())?
+            .with_loop_delay_calibration(
+                config.calibrate_loop_delay && !matches!(config.device, DeviceConfig::Noop {}),
+            ),
     ))
 }
 

@@ -89,6 +89,7 @@ struct Shared {
     backend: String,
     rx_defaults: RxDefaults,
     radio_calibration: RadioCalibration,
+    split_rx_to_tx_delay_ns: Mutex<Option<i64>>,
     rx_reference_bits: AtomicU32,
     rx_sample_rate_hz: Arc<AtomicU64>,
     /// Settable TX gain in dB, absent when clients cannot set it.
@@ -159,6 +160,12 @@ fn new_session_id() -> u32 {
 }
 
 impl Shared {
+    fn rx_to_tx_delay_ns(&self) -> Option<i64> {
+        self.split_rx_to_tx_delay_ns
+            .lock()
+            .or(self.radio_calibration.rx_to_tx_delay_ns)
+    }
+
     async fn settled_state(&self) -> parking_lot::MutexGuard<'_, State> {
         loop {
             let notified = self.settled.notified();
@@ -492,6 +499,12 @@ impl RadioControlSvc {
                 return Err(internal(e));
             }
         };
+        let mut tx_half = tx_half;
+        // The first TX tune after the split measures the loop delay.
+        tx_half
+            .set_tx_frequency_hz(config.tx_center_hz as f64)
+            .map_err(internal)?;
+        *self.shared.split_rx_to_tx_delay_ns.lock() = tx_half.rx_to_tx_delay_ns();
         let tick_rate = tx_half.tick_rate();
         if tick_rate == 0 {
             return Err(Status::failed_precondition(
@@ -598,7 +611,7 @@ impl RadioControlService for RadioControlSvc {
             let key = client_key(&_request)?;
             // Each client sees its own rates. The clock is shared and real, so every
             // client reads the same tick rate and the same device time.
-            let (tx_rate, rx_rate, config) = {
+            let (tx_rate, rx_rate, config, tx_slice_delay_ns) = {
                 let guard = registry.lock();
                 let client = guard.get(key);
                 (
@@ -607,6 +620,7 @@ impl RadioControlService for RadioControlSvc {
                         .filter(|c| c.rx_configured)
                         .and_then(|c| c.rx.sample_rate_hz),
                     *guard.config(),
+                    guard.tx_slice_delay_ns(key),
                 )
             };
             let range = |(minimum, maximum): (u64, u64)| proto::ValueRange {
@@ -629,7 +643,11 @@ impl RadioControlService for RadioControlSvc {
                 capabilities,
                 max_samples_per_packet: wire::MAX_SAMPLES_PER_PACKET as u32,
                 backend: self.shared.backend.clone(),
-                rx_to_tx_delay_ns: self.shared.radio_calibration.rx_to_tx_delay_ns,
+                // The TX slice does not remove its delay from client timestamps.
+                rx_to_tx_delay_ns: self
+                    .shared
+                    .rx_to_tx_delay_ns()
+                    .map(|delay_ns| delay_ns - tx_slice_delay_ns),
                 tx_full_scale_power_estimate_dbm: self
                     .shared
                     .radio_calibration
@@ -671,7 +689,7 @@ impl RadioControlService for RadioControlSvc {
             ),
             max_samples_per_packet: wire::MAX_SAMPLES_PER_PACKET as u32,
             backend: self.shared.backend.clone(),
-            rx_to_tx_delay_ns: self.shared.radio_calibration.rx_to_tx_delay_ns,
+            rx_to_tx_delay_ns: self.shared.rx_to_tx_delay_ns(),
             tx_full_scale_power_estimate_dbm: current_tx_estimate(&self.shared).map(f64::from),
             rx_reference_dbm: current_rx_reference(&self.shared).map(f64::from),
             tx_sample_rate_range: None,
@@ -1058,6 +1076,7 @@ impl RadioControlService for RadioControlSvc {
                     }
                 };
 
+                *shared.split_rx_to_tx_delay_ns.lock() = tx_half.rx_to_tx_delay_ns();
                 if tx_half.tick_rate() == 0
                     || rx_half.as_ref().is_some_and(|rx| rx.tick_rate() == 0)
                 {
@@ -1596,6 +1615,7 @@ pub async fn serve(
                 .to_bits(),
         ),
         radio_calibration,
+        split_rx_to_tx_delay_ns: Mutex::new(None),
         rx_sample_rate_hz: Arc::new(AtomicU64::new(0)),
         time_reference: tokio::sync::Mutex::new(None),
         tx_gain_range_db,

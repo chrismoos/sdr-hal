@@ -435,33 +435,6 @@ impl TxBlockAssembler {
     }
 }
 
-#[derive(Default)]
-struct TxSilenceWatchdog {
-    last_activity: Option<Instant>,
-}
-
-impl TxSilenceWatchdog {
-    fn arm(&mut self, now: Instant) {
-        self.last_activity = Some(now);
-    }
-
-    fn disarm(&mut self) {
-        self.last_activity = None;
-    }
-
-    fn note_samples(&mut self, now: Instant) {
-        if let Some(last) = self.last_activity.as_mut() {
-            *last = now;
-        }
-    }
-
-    fn expired(&self, now: Instant) -> Option<Duration> {
-        self.last_activity
-            .map(|last| now.duration_since(last))
-            .filter(|silent| *silent >= TX_SILENCE_TIMEOUT)
-    }
-}
-
 /// Where the daemon sends RX IQ and clock heartbeats. A hello packet establishes
 /// it on the transport it arrived over, so both directions share one transport.
 pub enum ReturnPath {
@@ -514,7 +487,6 @@ struct TxSlotState {
     assembler: TxBlockAssembler,
     diag: TxStreamDiag,
     sample_rate_hz: f64,
-    watchdog: TxSilenceWatchdog,
     /// Whether this client asked to transmit. The device runs while any slot has.
     enabled: bool,
     arrival: TxArrivalTiming,
@@ -526,7 +498,6 @@ impl TxSlotState {
             assembler: TxBlockAssembler::default(),
             diag: TxStreamDiag::default(),
             sample_rate_hz,
-            watchdog: TxSilenceWatchdog::default(),
             enabled: false,
             arrival: TxArrivalTiming::default(),
         }
@@ -982,7 +953,6 @@ impl TxBridge {
         let mut device_enabled = false;
         let mut grid_was_enabled = false;
         let mut slot_losses: Vec<(u64, u64, u64)> = Vec::new();
-        let mut retired: Vec<usize> = Vec::new();
         let mut timing = CompositeTxTiming::default();
         let mut last_timing_report = Instant::now();
         let mut last_loop = Instant::now();
@@ -1022,13 +992,8 @@ impl TxBridge {
                             // only follows the whole set of slots.
                             if index < slots.len() {
                                 slots[index].enabled = enable;
-                                if enable {
-                                    slots[index].watchdog.arm(Instant::now());
-                                } else {
-                                    slots[index].watchdog.disarm();
-                                    if let Some(grid) = self.grid.as_mut() {
-                                        grid.silence_slot(index);
-                                    }
+                                if !enable && let Some(grid) = self.grid.as_mut() {
+                                    grid.silence_slot(index);
                                 }
                             }
                             let want = slots.iter().any(|slot| slot.enabled);
@@ -1044,11 +1009,6 @@ impl TxBridge {
                             let _ = reply.send(result);
                         } else {
                             let result = tx.enable_transmit_at(enable, time_ticks);
-                            if !enable {
-                                slots[index].watchdog.disarm();
-                            } else if result.is_ok() {
-                                slots[index].watchdog.arm(Instant::now());
-                            }
                             if result.is_ok() {
                                 slots[index].enabled = enable;
                                 device_enabled = enable;
@@ -1220,7 +1180,6 @@ impl TxBridge {
                                 device_enabled = true;
                             }
                             slots[index].enabled = true;
-                            slots[index].watchdog.arm(Instant::now());
                             info!("radiod: composite slot {index} ordered its slice active");
                             continue;
                         }
@@ -1248,7 +1207,6 @@ impl TxBridge {
                                     "radiod: TX disable reached incomplete block {block_id} ({shortfall} samples short), dropping it"
                                 );
                             }
-                            slots[index].watchdog.disarm();
                             slots[index].enabled = false;
                             if let Some(grid) = self.grid.as_mut() {
                                 grid.silence_slot(index);
@@ -1272,7 +1230,6 @@ impl TxBridge {
                             }
                             continue;
                         }
-                        slots[index].watchdog.note_samples(Instant::now());
                         if slots[index].assembler.is_late(header.block_id) {
                             slots[index].diag.note_late();
                             if let Some((pending_id, shortfall)) =
@@ -1339,43 +1296,6 @@ impl TxBridge {
                         TX_SILENCE_TIMEOUT.as_millis(),
                         slot.diag.summary()
                     );
-                }
-                if let Some(silent) = slot.watchdog.expired(now) {
-                    slot.watchdog.disarm();
-                    slot.enabled = false;
-                    if self.grid.is_some() {
-                        warn!(
-                            "radiod: composite slot {index} sent no TX samples for {} ms, releasing its slice",
-                            silent.as_millis()
-                        );
-                        retired.push(index);
-                    } else {
-                        warn!(
-                            "radiod: no TX samples for {} ms while transmit enabled, disabling transmit",
-                            silent.as_millis()
-                        );
-                        if let Err(e) = tx.stop() {
-                            warn!("radiod: TX silence disable failed: {e}");
-                        }
-                        device_enabled = false;
-                    }
-                }
-            }
-
-            // A client that died mid-transmission must not leave the device radiating,
-            // so the last slice going silent stops it just as it does for one client.
-            for index in retired.drain(..) {
-                if let Some(grid) = self.grid.as_mut()
-                    && grid.retire_slot(index)
-                {
-                    info!("radiod: composite TX slot {index} released for reuse");
-                }
-                if device_enabled && !slots.iter().any(|slot| slot.enabled) {
-                    warn!("radiod: every composite slice went silent, disabling transmit");
-                    match tx.stop() {
-                        Ok(()) => device_enabled = false,
-                        Err(e) => warn!("radiod: TX silence disable failed: {e}"),
-                    }
                 }
             }
 
@@ -1528,7 +1448,6 @@ impl TxBridge {
                     if device_enabled && self.sessions.len() == 0 {
                         info!("radiod: the transmitting session ended, disabling transmit");
                         slots[0].enabled = false;
-                        slots[0].watchdog.disarm();
                         match tx.stop() {
                             Ok(()) => device_enabled = false,
                             Err(e) => warn!("radiod: TX disable failed: {e}"),
@@ -1543,7 +1462,6 @@ impl TxBridge {
                         }
                         if let Some(slot) = slots.get_mut(index) {
                             slot.enabled = false;
-                            slot.watchdog.disarm();
                             slot.assembler.reset();
                             slot.diag = TxStreamDiag::default();
                         }

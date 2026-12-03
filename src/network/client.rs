@@ -20,7 +20,8 @@ use super::wire::{
 use crate::{Radio, RadioRx, RadioTx, RxReadResult};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Long enough for a server that measures its loop delay while it opens a session.
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const HELLO_REPEATS: usize = 3;
 const RX_PACKET_QUEUE_CAPACITY: usize = 512;
 const RECV_BUF_LEN: usize = 65536;
@@ -392,7 +393,7 @@ impl Radio for NetworkRadio {
         Ok(response.actual_sample_rate_hz)
     }
 
-    fn split(self: Box<Self>) -> Result<(Box<dyn RadioTx>, Option<Box<dyn RadioRx>>), Error> {
+    fn split(mut self: Box<Self>) -> Result<(Box<dyn RadioTx>, Option<Box<dyn RadioRx>>), Error> {
         if self.tx_sample_rate_hz == 0.0 && !self.rx_configured {
             return Err(
                 "network radio: set_tx_sample_rate or setup_rx must run before split".into(),
@@ -434,6 +435,7 @@ impl Radio for NetworkRadio {
             samples_per_packet
         );
 
+        self.info = self.block_on("get_info", client.get_info(()))?;
         if self.info.tick_rate == 0 {
             return Err("network radio: server reported a zero tick rate".into());
         }

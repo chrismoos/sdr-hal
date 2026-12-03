@@ -214,6 +214,8 @@ pub(crate) struct Servo {
     /// Whether the map follows the measured rate. Without it the map stays the
     /// identity and the pulses only measure the oscillator.
     correct: bool,
+    /// The rate the map holds when it does not follow the measured one.
+    held_rate: Option<f64>,
     /// The most recent pulse offsets in seconds, oldest first, while uncorrected.
     phase_errors: std::collections::VecDeque<f64>,
 }
@@ -252,6 +254,7 @@ impl Servo {
         map: Arc<SharedMap>,
         status: Arc<SharedStatus>,
         correct: bool,
+        held_rate: Option<f64>,
     ) -> Self {
         let view = MapView::new(Arc::clone(&map));
         Self {
@@ -281,6 +284,7 @@ impl Servo {
             hdop: None,
             applied_rates: std::collections::VecDeque::with_capacity(STABILITY_WINDOW),
             correct,
+            held_rate,
             phase_errors: std::collections::VecDeque::with_capacity(STABILITY_WINDOW),
         }
     }
@@ -383,6 +387,9 @@ impl Servo {
                     self.rate = span / span.round() - 1.0;
                     if self.correct {
                         self.publish_segment(pulse, now, self.rate);
+                    } else if let Some(held_rate) = self.held_rate {
+                        self.rate = (self.rate - held_rate) / (1.0 + held_rate);
+                        self.publish_segment(pulse, now, held_rate);
                     }
                     self.phase = Phase::Settling;
                 }
@@ -618,9 +625,19 @@ mod tests {
         }
 
         fn with_correction(rate_error: f64, correct: bool) -> Self {
+            Self::with_held_rate(rate_error, correct, None)
+        }
+
+        fn with_held_rate(rate_error: f64, correct: bool, held_rate: Option<f64>) -> Self {
             let map = SharedMap::new();
             let status = SharedStatus::new();
-            let mut servo = Servo::new(TICK_RATE, Arc::clone(&map), Arc::clone(&status), correct);
+            let mut servo = Servo::new(
+                TICK_RATE,
+                Arc::clone(&map),
+                Arc::clone(&status),
+                correct,
+                held_rate,
+            );
             servo.set_receiver(&report_with_fix(true));
             Self {
                 servo,
@@ -739,6 +756,23 @@ mod tests {
             let mapped = bench.view.disciplined_at(Position::from_ticks(device));
             assert_eq!(mapped.minus(Position::from_ticks(device)), 0.0);
         }
+        let phase = bench.pulse_phase_ns(bench.second);
+        assert!(phase.abs() < 100.0, "phase={phase} ns");
+    }
+
+    #[test]
+    fn a_held_rate_keeps_a_locked_oscillator_on_the_pulses() {
+        const CLOCK_OFFSET: f64 = 5.65e-9;
+        let mut bench = Bench::with_held_rate(CLOCK_OFFSET, false, Some(CLOCK_OFFSET));
+        bench.jitter_ns = 40.0;
+        for _ in 0..120 {
+            bench.step();
+        }
+        let status = bench.status.status();
+        assert_eq!(status.lock, ReferenceLock::Locked);
+        assert!(status.rate_error_ppb.abs() < 5.0, "{status:?}");
+        let (rate, _) = bench.view.rate_at_device(bench.pulse_ticks(bench.second));
+        assert_eq!(rate, CLOCK_OFFSET);
         let phase = bench.pulse_phase_ns(bench.second);
         assert!(phase.abs() < 100.0, "phase={phase} ns");
     }

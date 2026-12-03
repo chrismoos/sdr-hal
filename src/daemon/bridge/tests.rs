@@ -200,27 +200,6 @@ fn assembler_discard_pending_clears_incomplete_block() {
 }
 
 #[test]
-fn silence_watchdog_fires_only_while_armed_and_quiet() {
-    let start = Instant::now();
-    let mut watchdog = TxSilenceWatchdog::default();
-    assert_eq!(watchdog.expired(start + TX_SILENCE_TIMEOUT * 2), None);
-
-    watchdog.arm(start);
-    let half = TX_SILENCE_TIMEOUT / 2;
-    assert_eq!(watchdog.expired(start + half), None);
-    watchdog.note_samples(start + half);
-    assert_eq!(watchdog.expired(start + TX_SILENCE_TIMEOUT), None);
-    assert_eq!(
-        watchdog.expired(start + half + TX_SILENCE_TIMEOUT),
-        Some(TX_SILENCE_TIMEOUT)
-    );
-
-    watchdog.disarm();
-    watchdog.note_samples(start);
-    assert_eq!(watchdog.expired(start + TX_SILENCE_TIMEOUT * 4), None);
-}
-
-#[test]
 fn a_continuous_packet_backlog_cannot_extend_the_silence_deadline_indefinitely() {
     let start = Instant::now();
     let mut wait = BacklogWait::default();

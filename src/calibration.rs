@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use num_complex::Complex32;
 
+use crate::shared_rx::{SharedRx, TapRx};
 use crate::{Radio, RadioRx, RadioTx, RxReadResult, TxRadioHealth, error::Error};
 
 /// Power and timing calibration for a radio. `None` means a value is unknown.
@@ -34,6 +37,7 @@ pub struct CalibratedRadio {
     tx_estimate: TxEstimate,
     rx_reference_valid: bool,
     rx_reference_gain_db: Option<f64>,
+    calibrate_loop_delay: bool,
 }
 
 /// A TX power estimate override and the gain it currently applies at.
@@ -84,7 +88,16 @@ impl CalibratedRadio {
             },
             rx_reference_valid: true,
             rx_reference_gain_db: None,
+            calibrate_loop_delay: false,
         })
+    }
+    /// When enabled, the first [`RadioTx::set_tx_frequency_hz`] after the split
+    /// transmits chirps at that frequency and sets `rx_to_tx_delay_ns`. RX is tuned to
+    /// the TX frequency for the measurement and keeps streaming. A failed measurement
+    /// keeps the existing value.
+    pub fn with_loop_delay_calibration(mut self, enabled: bool) -> Self {
+        self.calibrate_loop_delay = enabled;
+        self
     }
     /// Records the TX gain, in dB, at which the supplied `tx_full_scale_power_estimate_dbm`
     /// override applies. Hardware gain is unchanged. A later gain change moves the estimate
@@ -157,16 +170,20 @@ impl Radio for CalibratedRadio {
             rx_reference_dbm: self.calibration.rx_reference_dbm,
         };
         let tx_estimate = self.tx_estimate;
+        let tx_gain_db = self.inner.tx_gain_db();
         let (tx, rx) = self.inner.split()?;
+        let rx = rx.map(|inner| Arc::new(SharedRx::new(inner)));
         Ok((
             Box::new(CalibratedTx {
                 inner: tx,
                 calibration,
                 tx_estimate,
+                tx_gain_db,
+                loop_delay_rx: rx.clone().filter(|_| self.calibrate_loop_delay),
             }),
-            rx.map(|inner| {
+            rx.map(|shared| {
                 Box::new(CalibratedRx {
-                    inner,
+                    shared,
                     calibration,
                     reference_valid: self.rx_reference_valid,
                     reference_gain_db: self.rx_reference_gain_db,
@@ -217,7 +234,60 @@ struct CalibratedTx {
     inner: Box<dyn RadioTx>,
     calibration: RadioCalibration,
     tx_estimate: TxEstimate,
+    tx_gain_db: Option<f64>,
+    /// Present until the first TX tune, which measures the loop delay through it.
+    loop_delay_rx: Option<Arc<SharedRx>>,
 }
+
+impl CalibratedTx {
+    fn measure_loop_delay(&mut self, shared: &SharedRx, frequency_hz: f64) {
+        let measured = if shared.is_active() {
+            let mut tap = TapRx::new(shared);
+            crate::loop_delay::calibrate(
+                self.inner.as_mut(),
+                &mut tap,
+                frequency_hz,
+                self.tx_gain_db,
+            )
+        } else {
+            let mut radio = shared.radio();
+            let measured = crate::loop_delay::calibrate(
+                self.inner.as_mut(),
+                radio.as_mut(),
+                frequency_hz,
+                self.tx_gain_db,
+            );
+            if let Some(rx_frequency_hz) = shared.frequency_hz()
+                && let Err(error) = radio.set_rx_frequency(rx_frequency_hz)
+            {
+                log::warn!("loop delay: RX was not tuned back to {rx_frequency_hz} Hz: {error}");
+            }
+            measured
+        };
+        match measured {
+            Ok(delay) => {
+                log::info!(
+                    "loop delay: measured {:.1} ns at {frequency_hz} Hz (spread {:.1} ns over {} rounds)",
+                    delay.delay_ns,
+                    delay.stddev_ns,
+                    delay.kept_rounds
+                );
+                self.calibration.rx_to_tx_delay_ns = Some(delay.rx_to_tx_delay_ns());
+            }
+            // A composite `sdr-radiod` client cannot retune RX, so it keeps the delay
+            // the daemon measured and reported.
+            Err(error) if error.kind() == crate::error::ErrorKind::Unsupported => log::info!(
+                "loop delay: not measured by this radio, rx_to_tx_delay_ns stays {:?}: {error}",
+                self.rx_to_tx_delay_ns()
+            ),
+            Err(error) => log::warn!(
+                "loop delay: not measured at {frequency_hz} Hz, rx_to_tx_delay_ns stays {:?}: {error}",
+                self.rx_to_tx_delay_ns()
+            ),
+        }
+    }
+}
+
 impl RadioTx for CalibratedTx {
     fn clock_reader(&self) -> Option<Box<dyn crate::RadioClock>> {
         self.inner.clock_reader()
@@ -307,11 +377,16 @@ impl RadioTx for CalibratedTx {
         self.inner.tx_health()
     }
     fn set_tx_frequency_hz(&mut self, frequency_hz: f64) -> Result<(), Error> {
-        self.inner.set_tx_frequency_hz(frequency_hz)
+        self.inner.set_tx_frequency_hz(frequency_hz)?;
+        if let Some(shared) = self.loop_delay_rx.take() {
+            self.measure_loop_delay(&shared, frequency_hz);
+        }
+        Ok(())
     }
     fn set_tx_gain(&mut self, gain_db: f64) -> Result<f64, Error> {
         let applied = self.inner.set_tx_gain(gain_db)?;
         self.tx_estimate.follow_gain(applied);
+        self.tx_gain_db = Some(applied);
         Ok(applied)
     }
 }
@@ -319,47 +394,48 @@ impl RadioTx for CalibratedTx {
 struct CalibratedRx {
     reference_valid: bool,
     reference_gain_db: Option<f64>,
-    inner: Box<dyn RadioRx>,
+    shared: Arc<SharedRx>,
     calibration: RadioCalibration,
 }
 impl RadioRx for CalibratedRx {
     fn rx_sample_rate_hz(&self) -> f64 {
-        self.inner.rx_sample_rate_hz()
+        self.shared.sample_rate_hz()
     }
     fn rx_reference_dbm(&self) -> Option<f32> {
         match self.calibration.rx_reference_dbm {
             Some(reference) => self.reference_valid.then_some(reference),
-            None => self.inner.rx_reference_dbm(),
+            None => self.shared.radio().rx_reference_dbm(),
         }
     }
     fn tick_rate(&self) -> u64 {
-        self.inner.tick_rate()
+        self.shared.tick_rate()
     }
     fn get_hardware_time(&self) -> Result<u64, Error> {
-        self.inner.get_hardware_time()
+        self.shared.radio().get_hardware_time()
     }
     fn read(
         &mut self,
         buf: &mut [Complex32],
         timeout: crate::ReadTimeout,
     ) -> Result<RxReadResult, Error> {
-        self.inner.read(buf, timeout)
+        self.shared.read(buf, |radio, buf| radio.read(buf, timeout))
     }
     fn rx_read(&mut self, buf: &mut [Complex32], timeout_us: i64) -> Result<RxReadResult, Error> {
-        self.inner.rx_read(buf, timeout_us)
+        self.shared
+            .read(buf, |radio, buf| radio.rx_read(buf, timeout_us))
     }
     fn rx_activate(&mut self, time_ticks: Option<u64>) -> Result<(), Error> {
-        self.inner.rx_activate(time_ticks)
+        self.shared.activate(time_ticks)
     }
     fn stop(&mut self) -> Result<(), Error> {
-        self.inner.stop()
+        self.shared.stop()
     }
     fn set_rx_frequency(&mut self, frequency_hz: f64) -> Result<(), Error> {
-        self.inner.set_rx_frequency(frequency_hz)
+        self.shared.set_frequency(frequency_hz)
     }
     fn set_rx_gain(&mut self, gain_db: f64) -> Result<(), Error> {
         crate::stream::finite(gain_db, "RX gain")?;
-        self.inner.set_rx_gain(gain_db)?;
+        self.shared.radio().set_rx_gain(gain_db)?;
         self.reference_valid = self.reference_gain_db == Some(gain_db);
         Ok(())
     }

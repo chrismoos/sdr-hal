@@ -331,6 +331,7 @@ fn hardware_time_is_reported_in_disciplined_ticks() {
 /// A device receiving the tone on a carrier, with an oscillator that runs fast.
 struct FakeRx {
     rate_error: f64,
+    carrier_rate_error: f64,
     carrier_hz: Option<f64>,
     next_sample: u64,
     overflow: Arc<AtomicBool>,
@@ -363,7 +364,7 @@ impl RadioRx for FakeRx {
             let ticks = first_ticks + index as f64 * TICKS_PER_SAMPLE;
             let seconds = reference_seconds(ticks, self.rate_error);
             let low = self.carrier_hz.map_or(0.0, |carrier| {
-                -std::f64::consts::TAU * (carrier * self.rate_error * seconds).fract()
+                -std::f64::consts::TAU * (carrier * self.carrier_rate_error * seconds).fract()
             });
             *sample = tone(seconds) * Complex32::new(low.cos() as f32, low.sin() as f32);
         }
@@ -386,6 +387,7 @@ fn disciplined_rx(rate_error: f64, carrier_hz: Option<f64>) -> DisciplinedRx {
     DisciplinedRx::new(
         Box::new(FakeRx {
             rate_error,
+            carrier_rate_error: rate_error,
             carrier_hz,
             next_sample: 0,
             overflow: Arc::new(AtomicBool::new(false)),
@@ -466,6 +468,7 @@ fn an_rx_overflow_is_reported_and_the_stream_resumes_on_time() {
     let mut rx = DisciplinedRx::new(
         Box::new(FakeRx {
             rate_error,
+            carrier_rate_error: rate_error,
             carrier_hz: None,
             next_sample: 0,
             overflow: Arc::clone(&overflow),
@@ -586,5 +589,72 @@ fn throughput() {
         report_throughput(&format!("TX {case}"), samples, seconds);
         let (samples, seconds) = rx_throughput(carrier_hz);
         report_throughput(&format!("RX {case}"), samples, seconds);
+    }
+}
+
+/// The device clock above the tick rate with an exact oscillator.
+const CLOCK_OFFSET: f64 = 5.65e-9;
+
+fn rate_with_oscillator_error(oscillator_error: f64) -> f64 {
+    (1.0 + oscillator_error) * (1.0 + CLOCK_OFFSET) - 1.0
+}
+
+#[test]
+fn tx_carrier_correction_leaves_the_clock_offset_out() {
+    for oscillator_error in [0.0, -220e-9] {
+        let rate = rate_with_oscillator_error(oscillator_error);
+        let (tx, sent) = disciplined_tx(rate, Some(CARRIER_HZ));
+        let mut tx = tx.with_clock_offset(CLOCK_OFFSET);
+        write_tone(&mut tx, 400);
+        let sent = sent.lock();
+        let on_air: Vec<_> = sent
+            .samples
+            .iter()
+            .skip(64)
+            .map(|(ticks, sample)| {
+                let seconds = reference_seconds(*ticks, rate);
+                let excess = std::f64::consts::TAU * (CARRIER_HZ * oscillator_error * seconds);
+                let carrier = Complex32::new(excess.cos() as f32, excess.sin() as f32);
+                *sample * carrier * tone(seconds).conj()
+            })
+            .collect();
+        // A fixed carrier phase is allowed, a changing one is not.
+        let worst = on_air
+            .iter()
+            .map(|value| (*value - on_air[0]).norm())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-2, "oscillator={oscillator_error} worst={worst}");
+    }
+}
+
+#[test]
+fn rx_carrier_correction_leaves_the_clock_offset_out() {
+    for oscillator_error in [0.0, -220e-9] {
+        let rate = rate_with_oscillator_error(oscillator_error);
+        let mut rx = DisciplinedRx::new(
+            Box::new(FakeRx {
+                rate_error: rate,
+                carrier_rate_error: oscillator_error,
+                carrier_hz: Some(CARRIER_HZ),
+                next_sample: 0,
+                overflow: Arc::new(AtomicBool::new(false)),
+            }),
+            shared_with_rate(rate),
+            Arc::new(Kernel::new()),
+            Some(CARRIER_HZ),
+        )
+        .with_clock_offset(CLOCK_OFFSET);
+        let received: Vec<_> = read_blocks(&mut rx, 400)
+            .iter()
+            .skip(64)
+            .map(|(ticks, sample)| {
+                *sample * tone((ticks - MAP_START as f64) / TICK_RATE as f64).conj()
+            })
+            .collect();
+        let worst = received
+            .iter()
+            .map(|value| (*value - received[0]).norm())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-2, "oscillator={oscillator_error} worst={worst}");
     }
 }

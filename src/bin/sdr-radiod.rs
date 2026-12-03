@@ -83,8 +83,11 @@ async fn run(args: Args, config: RadiodConfig) -> Result<(), sdr_hal::error::Err
             if radio_config.rx_bandwidth_hz.is_none() && radio_config.device.has_rx() {
                 radio_config.rx_bandwidth_hz = Some(rate);
             }
+            radio_config.calibrate_loop_delay &= config.calibrate_loop_delay;
         }
         None => {
+            // The client measures through the daemon, so the device does not also measure.
+            radio_config.calibrate_loop_delay = false;
             radio_config.tx_sample_rate_hz = 0;
             radio_config.tx_bandwidth_hz = None;
             radio_config.rx_sample_rate_hz = None;

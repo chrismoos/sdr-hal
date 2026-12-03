@@ -1,4 +1,7 @@
 # HEAD
+- Fixed issue where `sdr-radiod` sometimes disabled transmit for composite clients.
+- Added automatic TX-to-RX loop delay calibration at startup.
+- Fixed timestamp drift on a UHD device when the requested master clock rate does not match the actual rate exactly. `"gps": "gpsdo"` resamples to remove it.
 
 # v0.2.1
 - Fixed a build issue.

@@ -497,7 +497,8 @@ impl RatePolicy {
 
 /// Flat settings, in JSON or YAML. Load, override fields, then call [`Self::open`].
 /// Omit both RX stream fields for TX-only operation. Tune frequency after splitting.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
 pub struct RadioConfig {
     /// Backend fields serialize at the top level alongside the stream fields.
     #[serde(flatten)]
@@ -517,6 +518,29 @@ pub struct RadioConfig {
     /// RX analog bandwidth in Hz. Set together with `rx_sample_rate_hz`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rx_bandwidth_hz: Option<usize>,
+    /// Measures the TX-to-RX loop delay the first time TX is tuned after the split. The
+    /// radio transmits chirps at that frequency. Defaults to enabled.
+    #[serde(skip_serializing_if = "is_true")]
+    pub calibrate_loop_delay: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for RadioConfig {
+    fn default() -> Self {
+        Self {
+            device: DeviceConfig::default(),
+            tx_rate_policy: RatePolicy::default(),
+            rx_rate_policy: RatePolicy::default(),
+            tx_sample_rate_hz: 0,
+            tx_bandwidth_hz: None,
+            rx_sample_rate_hz: None,
+            rx_bandwidth_hz: None,
+            calibrate_loop_delay: true,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for RadioConfig {
@@ -530,6 +554,7 @@ impl<'de> Deserialize<'de> for RadioConfig {
             tx_bandwidth_hz: Option<usize>,
             rx_sample_rate_hz: Option<usize>,
             rx_bandwidth_hz: Option<usize>,
+            calibrate_loop_delay: Option<bool>,
         }
         let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
         let mut stream_fields = serde_json::Map::new();
@@ -540,6 +565,7 @@ impl<'de> Deserialize<'de> for RadioConfig {
             "tx_bandwidth_hz",
             "rx_sample_rate_hz",
             "rx_bandwidth_hz",
+            "calibrate_loop_delay",
         ] {
             if let Some(value) = fields.remove(name) {
                 stream_fields.insert(name.to_owned(), value);
@@ -561,11 +587,20 @@ impl<'de> Deserialize<'de> for RadioConfig {
             tx_bandwidth_hz: streams.tx_bandwidth_hz,
             rx_sample_rate_hz: streams.rx_sample_rate_hz,
             rx_bandwidth_hz: streams.rx_bandwidth_hz,
+            calibrate_loop_delay: streams.calibrate_loop_delay.unwrap_or(true),
         })
     }
 }
 
 impl RadioConfig {
+    /// Every field except `device` takes its default.
+    pub fn new(device: DeviceConfig) -> Self {
+        Self {
+            device,
+            ..Self::default()
+        }
+    }
+
     /// Checks stream settings and calibration without touching files or hardware.
     /// Opening repeats validation after any runtime overrides.
     pub fn validate(&self) -> Result<(), Error> {
@@ -667,6 +702,26 @@ mod tests {
         // construction, so validation has nothing to reject.
         assert!(uhd_config(None, 2_000_000).validate().is_ok());
         assert!(uhd_config(Some(0), 2_000_000).validate().is_err());
+    }
+
+    #[test]
+    fn loop_delay_calibration_defaults_on_and_a_file_can_disable_it() {
+        assert!(RadioConfig::default().calibrate_loop_delay);
+        let enabled: RadioConfig = serde_json::from_str(r#"{"kind":"noop"}"#).unwrap();
+        assert!(enabled.calibrate_loop_delay);
+        assert!(
+            !serde_json::to_string(&enabled)
+                .unwrap()
+                .contains("calibrate_loop_delay")
+        );
+        let disabled: RadioConfig =
+            serde_json::from_str(r#"{"kind":"noop","calibrate_loop_delay":false}"#).unwrap();
+        assert!(!disabled.calibrate_loop_delay);
+        assert!(
+            serde_json::to_string(&disabled)
+                .unwrap()
+                .contains("calibrate_loop_delay")
+        );
     }
 
     #[test]
