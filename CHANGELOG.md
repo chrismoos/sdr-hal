@@ -1,4 +1,6 @@
 # HEAD
+
+# v0.3.1
 - Fixed bladeRF timestamp drift and transmit failures after loop delay calibration.
 - Loop delay calibration tolerates outlier rounds and low sample rates.
 
