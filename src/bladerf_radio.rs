@@ -154,10 +154,13 @@ impl BladeRfRadio {
         // Without a requested rate the device keeps the one it came up at. The tick rate
         // follows the sample rate here, so it must never be left at zero.
         let actual_rate = match sample_rate_hz {
-            Some(rate) => device.set_sample_rate(tx_ch, rate).map_err(|e| {
-                let context = format!("bladeRF: set TX sample rate: {}", e);
-                Error::from(e).context(context)
-            })?,
+            Some(rate) => applied_rate(
+                rate,
+                device.set_sample_rate(tx_ch, rate).map_err(|e| {
+                    let context = format!("bladeRF: set TX sample rate: {}", e);
+                    Error::from(e).context(context)
+                })?,
+            ),
             None => device.get_sample_rate(tx_ch).map_err(|e| {
                 let context = format!("bladeRF: get TX sample rate: {}", e);
                 Error::from(e).context(context)
@@ -258,13 +261,16 @@ impl Radio for BladeRfRadio {
                 "bladeRF: TX sample rate {sample_rate_hz} Hz exceeds u32"
             )));
         }
-        let actual = self
-            .device
-            .set_sample_rate(tx_channel(self.channel), rounded_hz as u32)
-            .map_err(|e| {
-                let context = format!("bladeRF: set TX sample rate: {}", e);
-                Error::from(e).context(context)
-            })?;
+        let requested = rounded_hz as u32;
+        let actual = applied_rate(
+            requested,
+            self.device
+                .set_sample_rate(tx_channel(self.channel), requested)
+                .map_err(|e| {
+                    let context = format!("bladeRF: set TX sample rate: {}", e);
+                    Error::from(e).context(context)
+                })?,
+        );
         self.sample_rate = actual;
         self.tx_sample_rate_hz = actual as f64;
         Ok(actual as f64)
@@ -323,13 +329,16 @@ impl Radio for BladeRfRadio {
             info!("bladeRF: RX RF port active: '{}'", port);
         }
 
-        let actual_rate = self
-            .device
-            .set_sample_rate(rx_ch, checked_u32_hz(sample_rate_hz, "RX sample rate")?)
-            .map_err(|e| {
-                let context = format!("bladeRF: set RX sample rate: {}", e);
-                Error::from(e).context(context)
-            })?;
+        let requested_rate = checked_u32_hz(sample_rate_hz, "RX sample rate")?;
+        let actual_rate = applied_rate(
+            requested_rate,
+            self.device
+                .set_sample_rate(rx_ch, requested_rate)
+                .map_err(|e| {
+                    let context = format!("bladeRF: set RX sample rate: {}", e);
+                    Error::from(e).context(context)
+                })?,
+        );
 
         let actual_bandwidth = self
             .device
@@ -506,11 +515,11 @@ impl RadioTx for BladeRfTxHalf {
         self.enable_transmit(false)
     }
     fn stop(&mut self) -> Result<(), Error> {
-        let ended = self.end_burst();
-        self._device
-            .enable_module(tx_channel(self.channel), false)?;
-        self.module_enabled = false;
-        ended
+        // Disabling the TX module restarts the FPGA timestamp counter, but libbladeRF keeps
+        // the last TX burst timestamp for the life of the device and rejects any burst that
+        // starts before it as BLADERF_ERR_TIME_PAST. Ending the burst idles TX and keeps the
+        // counter monotonic. Drop disables the module.
+        self.end_burst()
     }
 
     fn tx_sample_rate_hz(&self) -> f64 {
@@ -934,6 +943,15 @@ impl BladeRfTxHalf {
     }
 }
 
+/// libbladeRF truncates the rate to whole hertz, so a readback 1 Hz low is the requested rate.
+fn applied_rate(requested_hz: u32, readback_hz: u32) -> u32 {
+    if readback_hz.saturating_add(1) == requested_hz {
+        requested_hz
+    } else {
+        readback_hz
+    }
+}
+
 fn checked_u32_hz(value: f64, name: &str) -> Result<u32, Error> {
     crate::stream::positive_hz(value, name)?;
     if value > u32::MAX as f64 || value.fract() != 0.0 {
@@ -946,7 +964,15 @@ fn checked_u32_hz(value: f64, name: &str) -> Result<u32, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{META_STATUS_RX_FAULT, classify_rx_status};
+    use super::{META_STATUS_RX_FAULT, applied_rate, classify_rx_status};
+
+    #[test]
+    fn applied_rate_restores_a_readback_truncated_1_hz_low() {
+        assert_eq!(applied_rate(4_915_200, 4_915_199), 4_915_200);
+        assert_eq!(applied_rate(4_915_200, 4_915_200), 4_915_200);
+        assert_eq!(applied_rate(4_915_200, 4_915_000), 4_915_000);
+        assert_eq!(applied_rate(4_915_200, 4_915_201), 4_915_201);
+    }
 
     #[test]
     fn full_rx_read_with_fault_bit_is_hardware_status() {

@@ -15,8 +15,14 @@ const RX_READ_TIMEOUT_US: i64 = 500_000;
 const PRIMING_READS: usize = 4;
 const MAX_ROUND_BLOCKS: usize = 4096;
 const TRIM_MIN_ROUNDS: usize = 4;
+/// Rounds further than this from the median are dropped.
+const OUTLIER_SAMPLES: f64 = 2.0;
+/// Floor on the outlier distance at high sample rates.
+const OUTLIER_MIN_NS: f64 = 200.0;
 const CALIBRATION_MIN_ROUNDS: usize = 3;
 const CALIBRATION_MAX_STDDEV_NS: f64 = 100.0;
+/// Spread limit at low sample rates.
+const CALIBRATION_MAX_STDDEV_SAMPLES: f64 = 1.0;
 /// Low so the radio transmits no more power than the measurement needs.
 const CALIBRATION_START_GAIN_DB: f64 = 10.0;
 const CALIBRATION_GAIN_STEP_DB: f64 = 20.0;
@@ -368,10 +374,33 @@ pub fn measure(
         ));
     }
 
+    summarize(rounds, sample_rate_hz)
+}
+
+fn summarize(rounds: Vec<(f64, f64)>, sample_rate_hz: f64) -> Result<LoopDelay, Error> {
     let mut sorted: Vec<f64> = rounds.iter().map(|(delay_ns, _)| *delay_ns).collect();
     sorted.sort_by(f64::total_cmp);
-    let trim = usize::from(sorted.len() >= TRIM_MIN_ROUNDS);
-    let kept = &sorted[trim..sorted.len() - trim];
+    let middle = sorted.len() / 2;
+    let median_all = if sorted.len().is_multiple_of(2) {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    };
+    let tolerance_ns = (OUTLIER_SAMPLES * NANOS_PER_SECOND / sample_rate_hz).max(OUTLIER_MIN_NS);
+    let inliers: Vec<f64> = sorted
+        .iter()
+        .copied()
+        .filter(|delay_ns| (delay_ns - median_all).abs() <= tolerance_ns)
+        .collect();
+    if inliers.len() * 2 <= sorted.len() {
+        return Err(Error::from(format!(
+            "only {} of {} rounds agree within {tolerance_ns:.0} ns of the median {median_all:.0} ns",
+            inliers.len(),
+            sorted.len()
+        )));
+    }
+    let trim = usize::from(inliers.len() >= TRIM_MIN_ROUNDS);
+    let kept = &inliers[trim..inliers.len() - trim];
     let delay_ns = kept.iter().sum::<f64>() / kept.len() as f64;
     let variance = kept.iter().map(|d| (d - delay_ns).powi(2)).sum::<f64>() / kept.len() as f64;
     Ok(LoopDelay {
@@ -421,13 +450,24 @@ pub(crate) fn calibrate(
         tx.set_tx_gain(configured_db)?;
     }
     let delay = measured?;
+    log::info!(
+        "loop delay: rounds (ns, dB) {:?}",
+        delay
+            .rounds
+            .iter()
+            .map(|(delay_ns, snr_db)| (delay_ns.round() as i64, snr_db.round() as i64))
+            .collect::<Vec<_>>()
+    );
     if delay.kept_rounds < CALIBRATION_MIN_ROUNDS {
         return Err(Error::from(format!(
-            "only {} of the rounds found the chirp",
+            "only {} of the {} rounds that found the chirp were kept",
+            delay.kept_rounds,
             delay.rounds.len()
         )));
     }
-    if delay.stddev_ns > CALIBRATION_MAX_STDDEV_NS {
+    let max_stddev_ns = CALIBRATION_MAX_STDDEV_NS
+        .max(CALIBRATION_MAX_STDDEV_SAMPLES * NANOS_PER_SECOND / tx.tx_sample_rate_hz());
+    if delay.stddev_ns > max_stddev_ns {
         return Err(Error::from(format!(
             "the rounds spread {:.0} ns around {:.0} ns",
             delay.stddev_ns, delay.delay_ns
@@ -741,6 +781,34 @@ mod tests {
         assert_eq!(delay.kept_rounds, 3);
         assert_eq!(delay.rx_to_tx_delay_ns(), -expected_ns.round() as i64);
         assert!(!tx.air.lock().unwrap().tx_enabled);
+    }
+
+    #[test]
+    fn rounds_far_from_the_median_are_dropped() {
+        // 777.6 kS/s: one sample is 1286 ns, so rounds beyond 2572 ns of the median are outliers.
+        let rate = 777_600.0;
+        let rounds: Vec<(f64, f64)> = [
+            78_900.0, 79_100.0, 78_700.0, 79_300.0, 79_000.0, 66_000.0, 91_000.0, 79_050.0,
+        ]
+        .iter()
+        .map(|delay_ns| (*delay_ns, 30.0))
+        .collect();
+        let delay = summarize(rounds, rate).unwrap();
+        assert_eq!(delay.rounds.len(), 8);
+        // Six agree, and the lowest and highest of those are trimmed.
+        assert_eq!(delay.kept_rounds, 4);
+        assert!((delay.delay_ns - 79_012.5).abs() < 1.0, "{delay:?}");
+        assert!(delay.stddev_ns < 200.0, "{delay:?}");
+    }
+
+    #[test]
+    fn rounds_that_mostly_disagree_are_an_error() {
+        let rounds: Vec<(f64, f64)> = [79_000.0, 79_100.0, 60_000.0, 95_000.0]
+            .iter()
+            .map(|delay_ns| (*delay_ns, 30.0))
+            .collect();
+        let error = summarize(rounds, 777_600.0).unwrap_err().to_string();
+        assert!(error.contains("2 of 4 rounds agree"), "{error}");
     }
 
     #[test]

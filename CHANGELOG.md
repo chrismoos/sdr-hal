@@ -1,4 +1,6 @@
 # HEAD
+- Fixed bladeRF timestamp drift and transmit failures after loop delay calibration.
+- Loop delay calibration tolerates outlier rounds and low sample rates.
 
 # v0.3.0
 - Fixed issue where `sdr-radiod` sometimes disabled transmit for composite clients.
